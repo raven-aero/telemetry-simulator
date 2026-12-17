@@ -68,9 +68,9 @@ class StreamFilesService(IStreamFilesService):
                         if previous_time is not None and pts is not None:
                             await_time = (pts - previous_time).total_seconds()
                             
-                            if 0 < await_time < 1.0:
+                            if 0 < await_time <= 1.0:
                                 await asyncio.sleep(await_time)
-                            elif await_time < 0 or await_time >= 1.0:
+                            elif await_time < 0 or await_time > 1.0:
                                 logger.warning(StreamMessages.NOT_VALID_PTS_DIFF.format(await_time))
                         
                         if pts is not None:
