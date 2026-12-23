@@ -2,6 +2,7 @@ import asyncio
 from datetime import datetime, timezone
 import json
 import logging
+import time
 from pathlib import Path
 from typing import Dict, Set
 
@@ -45,9 +46,13 @@ class StreamFilesService(IStreamFilesService):
                 return partition_id
         raise RuntimeError(StreamMessages.ALL_PARTITIONS_USED)
 
-    async def _stream_file_worker(self, file_name: str, file_path: Path, partition: int) -> None:
+    async def _stream_file_worker(
+        self, file_name: str, file_path: Path, partition: int, drone_id: str | None
+    ) -> None:
         """Read file line by line and route directly to the designated partition."""
         topic = settings.MAIN_TOPIC_NAME
+        start = time.monotonic()
+        elapsed = 0.0
         try:
             async with aiofiles.open(file_path, mode="r", encoding="utf-8") as f:
                 while True:
@@ -58,7 +63,8 @@ class StreamFilesService(IStreamFilesService):
                             continue
                         
                         frame_data = json.loads(line)
-                        drone_id = frame_data.get(StreamMessages.DRONE_ID_KEY, file_name)
+                        if drone_id:
+                            frame_data[StreamMessages.DRONE_ID_KEY] = drone_id
 
                         # getting the PTS from the packet
                         pts_raw = frame_data.get(StreamMessages.PTS_KEY)
@@ -68,9 +74,12 @@ class StreamFilesService(IStreamFilesService):
                         if previous_time is not None and pts is not None:
                             await_time = (pts - previous_time).total_seconds()
                             
-                            if 0 < await_time < 1.0:
-                                await asyncio.sleep(await_time)
-                            elif await_time < 0 or await_time >= 1.0:
+                            if 0 < await_time <= 1.0:
+                                # wait by the clock, so a late packet does not delay the next ones
+                                elapsed += await_time
+                                delay = start + elapsed - time.monotonic()
+                                await asyncio.sleep(max(0, delay))
+                            elif await_time < 0 or await_time > 1.0:
                                 logger.warning(StreamMessages.NOT_VALID_PTS_DIFF.format(await_time))
                         
                         if pts is not None:
@@ -80,7 +89,7 @@ class StreamFilesService(IStreamFilesService):
                         message = KafkaMessageDTO(
                             topic=topic,
                             value=frame_data,
-                            key=drone_id,
+                            key=drone_id or file_name,
                             partition=partition,
                         )
                         await self._producer.send_message(message)
@@ -130,7 +139,7 @@ class StreamFilesService(IStreamFilesService):
             await self._db_manager.add_channel(add_channel_dto)
 
             task = asyncio.create_task(
-                self._stream_file_worker(file_name, file_path, partition)
+                self._stream_file_worker(file_name, file_path, partition, request.drone_id)
             )
             self._active_tasks[file_name] = task
 
