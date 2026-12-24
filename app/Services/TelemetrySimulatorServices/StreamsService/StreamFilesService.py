@@ -2,11 +2,12 @@ import asyncio
 from datetime import datetime, timezone
 import json
 import logging
+import time
 from pathlib import Path
 from typing import Dict, Set
 
 import aiofiles
-from app.Constants.Constants import KafkaConst
+from app.Constants.Constants import KafkaConst, SyncConst
 from app.Constants.StreamMessages import StreamMessages
 from app.Core.config import settings
 from app.DTOs.DBDTOs import AddChannelDbDTO, FileType
@@ -45,49 +46,78 @@ class StreamFilesService(IStreamFilesService):
                 return partition_id
         raise RuntimeError(StreamMessages.ALL_PARTITIONS_USED)
 
-    async def _stream_file_worker(self, file_name: str, file_path: Path, partition: int) -> None:
+    async def _stream_file_worker(
+        self, file_name: str, file_path: Path, partition: int, request: StartStreamDTO
+    ) -> None:
         """Read file line by line and route directly to the designated partition."""
         topic = settings.MAIN_TOPIC_NAME
+        drone_id = request.drone_id
+        first_position = 0.0
+        video_end = float("inf")
+        video_position = 0.0
+        loop_start = time.monotonic()
+
+        if request.video_seconds:
+            first_position = request.first_telemetry_seconds or 0.0
+            video_end = request.video_seconds
+            video_position = SyncConst.VIDEO_HEAD_START_SECONDS
+            loop_start -= video_position
+
         try:
             async with aiofiles.open(file_path, mode="r", encoding="utf-8") as f:
                 while True:
+                    first_time: datetime | None = None
                     previous_time: datetime | None = None   
+                    position = first_position
                     async for line in f:
                         line = line.strip()
                         if not line:
                             continue
                         
                         frame_data = json.loads(line)
-                        drone_id = frame_data.get(StreamMessages.DRONE_ID_KEY, file_name)
+                        if drone_id:
+                            frame_data[StreamMessages.DRONE_ID_KEY] = drone_id
 
                         # getting the PTS from the packet
                         pts_raw = frame_data.get(StreamMessages.PTS_KEY)
                         pts = datetime.fromisoformat(pts_raw) if pts_raw else None
 
-                        # calc the time to await
-                        if previous_time is not None and pts is not None:
-                            await_time = (pts - previous_time).total_seconds()
-                            
-                            if 0 < await_time < 1.0:
-                                await asyncio.sleep(await_time)
-                            elif await_time < 0 or await_time >= 1.0:
-                                logger.warning(StreamMessages.NOT_VALID_PTS_DIFF.format(await_time))
-                        
                         if pts is not None:
+                            first_time = first_time or pts
+
+                            if request.video_seconds:
+                                position = first_position + (pts - first_time).total_seconds()
+                            elif previous_time is not None:
+                                await_time = (pts - previous_time).total_seconds()
+
+                                if 0 < await_time <= 1.0:
+                                    position += await_time
+                                elif await_time < 0 or await_time > 1.0:
+                                    logger.warning(StreamMessages.NOT_VALID_PTS_DIFF.format(await_time))
+
                             previous_time = pts
+
+                        # no matching video frame
+                        if not video_position <= position < video_end:
+                            continue
+
+                        await asyncio.sleep(max(0, loop_start + position - time.monotonic()))
+
                         # chaning the UTC to current utc
                         frame_data[StreamMessages.CURRENT_PTS_KEY] = datetime.now(timezone.utc).isoformat()
                         message = KafkaMessageDTO(
                             topic=topic,
                             value=frame_data,
-                            key=drone_id,
+                            key=drone_id or file_name,
                             partition=partition,
                         )
                         await self._producer.send_message(message)
 
                     logger.info(StreamMessages.SENDING_IN_LOOP.format(file_name))
                     await f.seek(0)
-                    previous_time = None
+                    loop_start += request.video_seconds or position
+                    video_position = 0.0
+                    await asyncio.sleep(max(0, loop_start - time.monotonic()))
 
         except asyncio.CancelledError:
             logger.info(StreamMessages.STREAM_STOPPED.format(file_name))
@@ -130,7 +160,7 @@ class StreamFilesService(IStreamFilesService):
             await self._db_manager.add_channel(add_channel_dto)
 
             task = asyncio.create_task(
-                self._stream_file_worker(file_name, file_path, partition)
+                self._stream_file_worker(file_name, file_path, partition, request)
             )
             self._active_tasks[file_name] = task
 

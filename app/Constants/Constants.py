@@ -30,6 +30,10 @@ class FastConf:
 
     APP_MODULE = "app.main:app"
 
+class SyncConst:
+    # How long the video is already playing when the telemetry starts.
+    VIDEO_HEAD_START_SECONDS = 0.75
+
 class KafkaConst:
     MAX_PARTITIONS = 10
     NEW_DRONE_PARAM ="server_drone_id"
